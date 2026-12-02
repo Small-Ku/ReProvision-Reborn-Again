@@ -10,6 +10,7 @@
 #import "RPVTroubleshootingCertificatesViewController.h"
 #import "EEAppleServices.h"
 #import "RPVResources.h"
+#import "EEProvisioning.h"
 
 #if !TARGET_OS_TV
 #import <TORoundedTableView/TORoundedTableView.h>
@@ -17,7 +18,11 @@
 #import <TORoundedTableView/TORoundedTableViewCell.h>
 #endif
 
+#if TARGET_OS_TV
 @interface RPVTroubleshootingCertificatesViewController ()
+#else
+@interface RPVTroubleshootingCertificatesViewController () <UIDocumentPickerDelegate>
+#endif
 @property (nonatomic, strong) NSMutableArray *dataSource;
 
 @property (nonatomic, strong) UITableView *tableView;
@@ -77,6 +82,9 @@
     ///////////////////////////////////////////////////////////////////////////
 
     [[self navigationItem] setTitle:@"Certificates"];
+#if !TARGET_OS_TV
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Identity" style:UIBarButtonItemStylePlain target:self action:@selector(_manageImportedIdentity)];
+#endif
 
     // Pull down registered certs from Apple's servers.
     [self _requestAllDevelopmentCodesigningCertificates];
@@ -89,6 +97,81 @@
     }
 #endif
 }
+
+#if !TARGET_OS_TV
+- (void)_showIdentityMessage:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Signing Identity" message:message preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)_manageImportedIdentity {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Signing Identity" message:@"Import a PKCS#12 file for your currently signed-in developer team. Imported identities never trigger automatic certificate replacement." preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Import PKCS#12" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"com.rsa.pkcs-12", @"public.data"] inMode:UIDocumentPickerModeOpen];
+        picker.delegate = self;
+        [self presentViewController:picker animated:YES completion:nil];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Remove Imported Identity" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"Return to managed certificates?" message:@"This removes only the local imported identity. The next signing operation may use ReProvision's normal certificate creation and replacement workflow." preferredStyle:UIAlertControllerStyleAlert];
+        [confirm addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        [confirm addAction:[UIAlertAction actionWithTitle:@"Remove" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *remove) {
+            NSError *error = nil;
+            BOOL success = [EEProvisioning clearImportedSigningIdentityWithError:&error];
+            [self _showIdentityMessage:success ? @"Imported identity removed. No certificate was revoked." : error.localizedDescription];
+        }]];
+        [self presentViewController:confirm animated:YES completion:nil];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    if (!url) return;
+    BOOL access = [url startAccessingSecurityScopedResource];
+    NSNumber *size = nil;
+    BOOL sizeOK = [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil] && size.unsignedLongLongValue <= 1024 * 1024;
+    NSData *data = sizeOK ? [NSData dataWithContentsOfURL:url options:0 error:nil] : nil;
+    if (access) [url stopAccessingSecurityScopedResource];
+    if (!data.length || data.length > 1024 * 1024) {
+        [self _showIdentityMessage:@"Unable to read a PKCS#12 file of at most 1 MiB."];
+        return;
+    }
+    UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"PKCS#12 Password" message:@"Enter the file's import password, not your Apple Account password." preferredStyle:UIAlertControllerStyleAlert];
+    [prompt addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.secureTextEntry = YES;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    __weak UIAlertController *weakPrompt = prompt;
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Import" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *password = weakPrompt.textFields.firstObject.text ?: @"";
+        NSString *team = [RPVResources getTeamID];
+        if (!team.length) { [self _showIdentityMessage:@"Sign in to a developer team first."]; return; }
+        self.navigationItem.rightBarButtonItem.enabled = NO;
+        [[EEAppleServices sharedInstance] ensureSessionWithIdentity:[RPVResources getUsername] gsToken:[RPVResources getPassword] andCompletionHandler:^(NSError *sessionError, NSDictionary *plist) {
+            if (sessionError) {
+                dispatch_async(dispatch_get_main_queue(), ^{ self.navigationItem.rightBarButtonItem.enabled = YES; [self _showIdentityMessage:@"Unable to authenticate the current account."]; });
+                return;
+            }
+            [[EEAppleServices sharedInstance] listAllDevelopmentCertificatesForTeamID:team systemType:EESystemTypeiOS withCompletionHandler:^(NSError *portalError, NSDictionary *response) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    self.navigationItem.rightBarButtonItem.enabled = YES;
+                    if (portalError || ![[RPVResources getTeamID] isEqualToString:team]) {
+                        [self _showIdentityMessage:@"Unable to verify the current developer team."]; return;
+                    }
+                    NSError *importError = nil;
+                    BOOL success = [EEProvisioning importSigningIdentity:data password:password teamID:team portalCertificates:response[@"data"] error:&importError];
+                    [self _showIdentityMessage:success ? @"Signing identity imported. No certificate was created or revoked." : (importError.localizedDescription ?: @"Unable to import the identity.")];
+                });
+            }];
+        }];
+    }]];
+    [self presentViewController:prompt animated:YES completion:nil];
+}
+#endif
 
 - (void)didReceiveMemoryWarning {
     [super didReceiveMemoryWarning];

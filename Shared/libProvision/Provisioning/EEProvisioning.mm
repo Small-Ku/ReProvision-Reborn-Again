@@ -13,6 +13,8 @@
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
+#include "RPVImportedIdentityCrypto.h"
+#import <Security/Security.h>
 #include <cstdio>
 #include <iostream>
 
@@ -59,7 +61,108 @@ static BOOL RPVPrivateKeyMatchesCertificate(NSString *privateKey, NSDictionary *
     return matches;
 }
 
+static NSString *const RPVImportedIdentityService = @"jp.soh.reprovision";
+static NSString *const RPVImportedIdentityAccount = @"importedSigningIdentity";
+
+static NSError *RPVIdentityError(NSString *message) {
+    return [NSError errorWithDomain:@"jp.soh.reprovision.importedIdentity" code:1
+                            userInfo:@{NSLocalizedDescriptionKey: message}];
+}
+
+// Compare the exact certificate, not its name, machine ID, or only its public key.
+static NSDictionary *RPVFindImportedCertificate(NSData *der, NSString *privateKey, NSArray *certificates) {
+    if (![der isKindOfClass:[NSData class]] || !der.length ||
+        ![privateKey isKindOfClass:[NSString class]] || !privateKey.length ||
+        ![certificates isKindOfClass:[NSArray class]]) return nil;
+    for (id record in certificates) {
+        if (![record isKindOfClass:[NSDictionary class]]) continue;
+        id attributes = record[@"attributes"];
+        if (![attributes isKindOfClass:[NSDictionary class]]) continue;
+        id content = attributes[@"certificateContent"];
+        if (![content isKindOfClass:[NSString class]]) continue;
+        NSData *candidate = [[NSData alloc] initWithBase64EncodedString:content options:0];
+        if (![candidate isEqualToData:der]) continue;
+        const unsigned char *bytes = (const unsigned char *)candidate.bytes;
+        X509 *cert = d2i_X509(NULL, &bytes, (long)candidate.length);
+        BOOL valid = RPVImportedCertificateIsCurrent(cert);
+        X509_free(cert);
+        if (valid && RPVPrivateKeyMatchesCertificate(privateKey, attributes)) return attributes;
+    }
+    return nil;
+}
+
+// Marker stays in the local certificate dictionary passed between provisioning stages.
+static NSString *const RPVImportedCertificateMarker = @"RPVImportedSigningIdentity";
+
+static BOOL RPVProfileContainsImportedCertificate(NSData *profile, NSDictionary *certificate) {
+    if (![profile isKindOfClass:[NSData class]]) return NO;
+    NSData *der = [[NSData alloc] initWithBase64EncodedString:certificate[@"certificateContent"] options:0];
+    if (!der.length) return NO;
+    BIO *payload = RPVDecodeImportedIdentityProfile((const unsigned char *)profile.bytes, profile.length);
+    if (!payload) return NO;
+    char *bytes = NULL;
+    long length = BIO_get_mem_data(payload, &bytes);
+    NSData *data = length > 0 ? [NSData dataWithBytes:bytes length:(NSUInteger)length] : nil;
+    BIO_free(payload);
+    if (!data) return NO;
+    id plist = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:nil];
+    if (![plist isKindOfClass:[NSDictionary class]]) return NO;
+    id certificates = plist[@"DeveloperCertificates"];
+    return [certificates isKindOfClass:[NSArray class]] && [certificates containsObject:der];
+}
+
 @implementation EEProvisioning
+
++ (BOOL)importSigningIdentity:(NSData *)data password:(NSString *)password teamID:(NSString *)teamID portalCertificates:(NSArray *)certificates error:(NSError **)error {
+    if (!data.length || data.length > 1024 * 1024 || !teamID.length || !password) {
+        if (error) *error = RPVIdentityError(@"Choose a PKCS#12 file and sign in to a developer team first.");
+        return NO;
+    }
+    EVP_PKEY *key = NULL;
+    X509 *cert = NULL;
+    BIO *pem = NULL;
+    NSData *der = nil;
+    NSString *privateKey = nil;
+    if (RPVParseImportedPKCS12((const unsigned char *)data.bytes, data.length, password.UTF8String, &key, &cert)) {
+        int size = i2d_X509(cert, NULL);
+        if (size > 0) {
+            NSMutableData *encoded = [NSMutableData dataWithLength:(NSUInteger)size];
+            unsigned char *out = (unsigned char *)encoded.mutableBytes;
+            if (i2d_X509(cert, &out) == size) der = encoded;
+        }
+        pem = BIO_new(BIO_s_mem());
+        if (pem && PEM_write_bio_PrivateKey(pem, key, NULL, NULL, 0, NULL, NULL) == 1) {
+            char *buffer = NULL;
+            long length = BIO_get_mem_data(pem, &buffer);
+            if (length > 0) privateKey = [[NSString alloc] initWithBytes:buffer length:(NSUInteger)length encoding:NSUTF8StringEncoding];
+        }
+    }
+    BIO_free(pem);
+    X509_free(cert);
+    EVP_PKEY_free(key);
+    if (!der || !privateKey.length) {
+        if (error) *error = RPVIdentityError(@"Cannot open this PKCS#12 identity. Check its password and format.");
+        return NO;
+    }
+    if (!RPVFindImportedCertificate(der, privateKey, certificates)) {
+        if (error) *error = RPVIdentityError(@"The imported identity is not a valid certificate of the selected developer team.");
+        return NO;
+    }
+    // A single Keychain item keeps the imported team, certificate and key together.
+    // Leave the original managed identity untouched for explicit rollback.
+    NSData *record = [NSPropertyListSerialization dataWithPropertyList:@{ @"teamID": teamID, @"certificate": der, @"privateKey": privateKey }
+                                                               format:NSPropertyListBinaryFormat_v1_0 options:0 error:error];
+    return record && [SAMKeychain setPasswordData:record forService:RPVImportedIdentityService account:RPVImportedIdentityAccount error:error];
+}
+
++ (BOOL)clearImportedSigningIdentityWithError:(NSError **)error {
+    NSError *deleteError = nil;
+    BOOL success = [SAMKeychain deletePasswordForService:RPVImportedIdentityService account:RPVImportedIdentityAccount error:&deleteError];
+    if (success || ([deleteError.domain isEqualToString:kSAMKeychainErrorDomain] && deleteError.code == errSecItemNotFound)) return YES;
+    if (error) *error = deleteError ?: RPVIdentityError(@"Cannot remove the imported identity.");
+    return NO;
+}
+
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // Initialisation
@@ -207,7 +310,11 @@ static BOOL RPVPrivateKeyMatchesCertificate(NSString *privateKey, NSDictionary *
                 }
 
                 [self _provisioningStageFourWithIdentifier:identifier appIdId:appIdId systemType:systemType andCallback:^(NSError *error, NSData *embeddedMobileprovision) {
-                    // All done, return back to caller.
+                    if (!error && [certificate[RPVImportedCertificateMarker] isEqual:@YES] &&
+                        !RPVProfileContainsImportedCertificate(embeddedMobileprovision, certificate)) {
+                        completionHandler(RPVIdentityError(@"The new provisioning profile does not contain the imported certificate. The app was not re-signed."), nil, nil, nil, nil);
+                        return;
+                    }
                     completionHandler(error, embeddedMobileprovision, privateKey, certificate, entitlements);
                 }];
             }];
@@ -295,6 +402,31 @@ static BOOL RPVPrivateKeyMatchesCertificate(NSString *privateKey, NSDictionary *
     [[EEAppleServices sharedInstance] listAllDevelopmentCertificatesForTeamID:[[EEAppleServices sharedInstance] currentTeamID] systemType:systemType withCompletionHandler:^(NSError *error, NSDictionary *plist) {
         if (error) {
             completionHandler(error, nil, nil);
+            return;
+        }
+
+        // Imported identities are pinned to the selected team and exact certificate.
+        // Never fall through to managed certificate creation/revocation when the import is unusable.
+        NSError *readError = nil;
+        NSData *imported = [SAMKeychain passwordDataForService:RPVImportedIdentityService account:RPVImportedIdentityAccount error:&readError];
+        if (imported) {
+            id record = [NSPropertyListSerialization propertyListWithData:imported options:NSPropertyListImmutable format:NULL error:nil];
+            NSString *team = [[EEAppleServices sharedInstance] currentTeamID];
+            NSDictionary *match = nil;
+            if ([record isKindOfClass:[NSDictionary class]] && [record[@"teamID"] isEqual:team] && team.length) {
+                match = RPVFindImportedCertificate(record[@"certificate"], record[@"privateKey"], plist[@"data"]);
+            }
+            if (!match) {
+                completionHandler(RPVIdentityError(@"Imported signing identity is unavailable, expired, revoked, or belongs to another team. Re-import it explicitly; no certificate was changed."), nil, nil);
+                return;
+            }
+            NSMutableDictionary *selected = [match mutableCopy];
+            selected[RPVImportedCertificateMarker] = @YES;
+            completionHandler(nil, record[@"privateKey"], selected);
+            return;
+        }
+        if (![readError.domain isEqualToString:kSAMKeychainErrorDomain] || readError.code != errSecItemNotFound) {
+            completionHandler(RPVIdentityError(@"Cannot read imported signing identity from Keychain; no certificate was changed."), nil, nil);
             return;
         }
 
