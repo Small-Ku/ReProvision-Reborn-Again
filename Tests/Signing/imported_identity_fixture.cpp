@@ -15,7 +15,7 @@ static std::vector<unsigned char> read(const char *path) {
     return std::vector<unsigned char>(std::istreambuf_iterator<char>(in), {});
 }
 int main(int argc, char **argv) {
-    if (argc != 6) return 2;
+    if (argc != 8) return 2;
     EVP_PKEY *key = NULL;
     X509 *cert = NULL;
     auto p12 = read(argv[1]);
@@ -37,6 +37,14 @@ int main(int argc, char **argv) {
     check(RPVParseImportedPKCS12(empty.data(), empty.size(), "", &key, &cert), "empty password archive imports");
     EVP_PKEY_free(key);
     X509_free(cert);
+    auto unprotected = read(argv[6]);
+    check(!RPVParseImportedPKCS12(unprotected.data(), unprotected.size(), "", &key, &cert) && !key && !cert, "no MAC requires explicit consent");
+    check(RPVParseImportedPKCS12(unprotected.data(), unprotected.size(), "", &key, &cert, true), "explicit unprotected identity imports");
+    EVP_PKEY_free(key); X509_free(cert);
+    auto mismatched = read(argv[7]);
+    check(!RPVParseImportedPKCS12(mismatched.data(), mismatched.size(), "", &key, &cert, true) && !key && !cert, "unprotected mismatched identity rejected");
+    auto protectedArchive = read(argv[1]);
+    check(!RPVParseImportedPKCS12(protectedArchive.data(), protectedArchive.size(), "wrong", &key, &cert, true) && !key && !cert, "unprotected consent never bypasses an existing MAC");
     auto cms = read(argv[4]);
     auto expected = read(argv[5]);
     BIO *payload = RPVDecodeImportedIdentityProfile(cms.data(), cms.size());

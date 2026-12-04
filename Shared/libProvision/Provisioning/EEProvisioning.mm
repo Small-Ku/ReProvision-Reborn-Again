@@ -113,7 +113,7 @@ static BOOL RPVProfileContainsImportedCertificate(NSData *profile, NSDictionary 
 
 @implementation EEProvisioning
 
-+ (BOOL)importSigningIdentity:(NSData *)data password:(NSString *)password teamID:(NSString *)teamID portalCertificates:(NSArray *)certificates error:(NSError **)error {
++ (BOOL)importSigningIdentity:(NSData *)data password:(NSString *)password allowUnprotected:(BOOL)allowUnprotected teamID:(NSString *)teamID portalCertificates:(NSArray *)certificates error:(NSError **)error {
     if (!data.length || data.length > 1024 * 1024 || !teamID.length || !password) {
         if (error) *error = RPVIdentityError(@"Choose a PKCS#12 file and sign in to a developer team first.");
         return NO;
@@ -123,7 +123,7 @@ static BOOL RPVProfileContainsImportedCertificate(NSData *profile, NSDictionary 
     BIO *pem = NULL;
     NSData *der = nil;
     NSString *privateKey = nil;
-    if (RPVParseImportedPKCS12((const unsigned char *)data.bytes, data.length, password.UTF8String, &key, &cert)) {
+    if (RPVParseImportedPKCS12((const unsigned char *)data.bytes, data.length, password.UTF8String, &key, &cert, allowUnprotected)) {
         int size = i2d_X509(cert, NULL);
         if (size > 0) {
             NSMutableData *encoded = [NSMutableData dataWithLength:(NSUInteger)size];

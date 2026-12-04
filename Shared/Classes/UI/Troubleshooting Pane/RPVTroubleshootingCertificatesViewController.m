@@ -180,7 +180,7 @@
         return;
     }
     NSData *data = [buffer copy];
-    UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"PKCS#12 Password" message:@"Enter the file's import password, not your Apple Account password." preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"PKCS#12 Password" message:@"Enter the file's import password, not your Apple Account password. Import Unprotected accepts only a file with no password protection or integrity MAC. Use it only for a file you exported yourself and kept on this device." preferredStyle:UIAlertControllerStyleAlert];
     [prompt addTextFieldWithConfigurationHandler:^(UITextField *field) {
         field.secureTextEntry = YES;
         field.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -188,7 +188,7 @@
     }];
     [prompt addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     __weak UIAlertController *weakPrompt = prompt;
-    [prompt addAction:[UIAlertAction actionWithTitle:@"Import" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+    void (^importIdentity)(BOOL) = ^(BOOL allowUnprotected) {
         NSString *password = weakPrompt.textFields.firstObject.text ?: @"";
         NSString *team = [RPVResources getTeamID];
         if (!team.length) { [self _showIdentityMessage:@"Sign in to a developer team first."]; return; }
@@ -205,12 +205,14 @@
                         [self _showIdentityMessage:@"Unable to verify the current developer team."]; return;
                     }
                     NSError *importError = nil;
-                    BOOL success = [EEProvisioning importSigningIdentity:data password:password teamID:team portalCertificates:response[@"data"] error:&importError];
+                    BOOL success = [EEProvisioning importSigningIdentity:data password:password allowUnprotected:allowUnprotected teamID:team portalCertificates:response[@"data"] error:&importError];
                     [self _showIdentityMessage:success ? @"Signing identity imported. No certificate was created or revoked." : (importError.localizedDescription ?: @"Unable to import the identity.")];
                 });
             }];
         }];
-    }]];
+    };
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Import" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { importIdentity(NO); }]];
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Import Unprotected" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) { importIdentity(YES); }]];
     [self presentViewController:prompt animated:YES completion:nil];
 }
 #endif

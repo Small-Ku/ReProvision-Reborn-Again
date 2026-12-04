@@ -14,17 +14,74 @@ static inline void RPVInitializeIdentityCrypto() {
 #endif
 }
 
+// Accept only an explicitly selected, unprotected PFX containing exactly one
+// plaintext key bag and one X.509 certificate bag. Never fall back when a MAC
+// exists but verification fails. The caller must also verify the developer team.
+static inline bool RPVHasPKCS12MAC(PKCS12 *archive) {
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+    return archive->mac != NULL;
+#else
+    return PKCS12_mac_present(archive) == 1;
+#endif
+}
+
+static inline bool RPVParseUnprotectedPKCS12(PKCS12 *archive, EVP_PKEY **key, X509 **cert) {
+    STACK_OF(PKCS7) *safes = PKCS12_unpack_authsafes(archive);
+    bool ok = safes && sk_PKCS7_num(safes) >= 1 && sk_PKCS7_num(safes) <= 2;
+    for (int i = 0; ok && i < sk_PKCS7_num(safes); ++i) {
+        PKCS7 *safe = sk_PKCS7_value(safes, i);
+        if (!safe || !PKCS7_type_is_data(safe)) { ok = false; break; }
+        STACK_OF(PKCS12_SAFEBAG) *bags = PKCS12_unpack_p7data(safe);
+        ok = bags && sk_PKCS12_SAFEBAG_num(bags) >= 1 && sk_PKCS12_SAFEBAG_num(bags) <= 2;
+        for (int j = 0; ok && j < sk_PKCS12_SAFEBAG_num(bags); ++j) {
+            PKCS12_SAFEBAG *bag = sk_PKCS12_SAFEBAG_value(bags, j);
+            if (!bag) { ok = false; break; }
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+            int type = M_PKCS12_bag_type(bag);
+#else
+            int type = PKCS12_SAFEBAG_get_nid(bag);
+#endif
+            if (type == NID_keyBag && !*key) {
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+                *key = EVP_PKCS82PKEY(bag->value.keybag);
+#else
+                *key = EVP_PKCS82PKEY(PKCS12_SAFEBAG_get0_p8inf(bag));
+#endif
+                ok = *key != NULL;
+            } else if (type == NID_certBag && !*cert) {
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+                *cert = PKCS12_certbag2x509(bag);
+#else
+                *cert = PKCS12_SAFEBAG_get1_cert(bag);
+#endif
+                ok = *cert != NULL;
+            } else {
+                ok = false;
+            }
+        }
+        sk_PKCS12_SAFEBAG_pop_free(bags, PKCS12_SAFEBAG_free);
+    }
+    sk_PKCS7_pop_free(safes, PKCS7_free);
+    return ok && *key && *cert;
+}
+
 // The caller owns the returned key and certificate only on success.
-static inline bool RPVParseImportedPKCS12(const unsigned char *bytes, size_t size, const char *password, EVP_PKEY **key, X509 **cert) {
+static inline bool RPVParseImportedPKCS12(const unsigned char *bytes, size_t size, const char *password, EVP_PKEY **key, X509 **cert, bool allowUnprotected = false) {
     *key = NULL;
     *cert = NULL;
     if (!bytes || !size || size > 1024 * 1024 || !password) return false;
     RPVInitializeIdentityCrypto();
     const unsigned char *cursor = bytes;
     PKCS12 *archive = d2i_PKCS12(NULL, &cursor, (long)size);
-    bool valid = archive && cursor == bytes + size &&
-        PKCS12_parse(archive, password, key, cert, NULL) == 1 &&
-        *key && *cert && X509_check_private_key(*cert, *key) == 1;
+    bool valid = false;
+    if (archive && cursor == bytes + size) {
+        if (RPVHasPKCS12MAC(archive)) {
+            valid = PKCS12_parse(archive, password, key, cert, NULL) == 1;
+        } else if (allowUnprotected) {
+            valid = RPVParseUnprotectedPKCS12(archive, key, cert);
+        }
+    }
+    valid = valid && *key && *cert && X509_check_private_key(*cert, *key) == 1;
     PKCS12_free(archive);
     if (!valid) {
         EVP_PKEY_free(*key);
