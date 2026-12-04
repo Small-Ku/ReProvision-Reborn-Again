@@ -108,7 +108,7 @@
 - (void)_manageImportedIdentity {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Signing Identity" message:@"Import a PKCS#12 file for your currently signed-in developer team. Imported identities never trigger automatic certificate replacement." preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"Import PKCS#12" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"com.rsa.pkcs-12", @"public.data"] inMode:UIDocumentPickerModeImport];
+        UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"com.rsa.pkcs-12", @"public.data"] inMode:UIDocumentPickerModeOpen];
         picker.delegate = self;
         [self presentViewController:picker animated:YES completion:nil];
     }]];
@@ -126,18 +126,30 @@
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentAtURL:(NSURL *)url {
+    if (url) [self documentPicker:controller didPickDocumentsAtURLs:@[url]];
+}
+
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     NSURL *url = urls.firstObject;
     if (!url) return;
-    // Import mode supplies an app-owned copy instead of an external open-in-place URL.
-    // Do not require file-provider size metadata; enforce the limit on bytes actually read.
+    // Open in place: the system grants access to the user-selected document.
+    // Coordinate the read with its provider rather than requiring an app container copy.
     const NSUInteger limit = 1024 * 1024;
     BOOL access = [url startAccessingSecurityScopedResource];
-    NSInputStream *stream = [NSInputStream inputStreamWithURL:url];
-    NSMutableData *buffer = [NSMutableData data];
-    NSError *readError = nil;
-    BOOL tooLarge = NO;
-    if (stream) {
+    __block NSMutableData *buffer = [NSMutableData data];
+    __block NSError *readError = nil;
+    __block BOOL tooLarge = NO;
+    __block BOOL didRead = NO;
+    NSError *coordinationError = nil;
+    NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+    [coordinator coordinateReadingItemAtURL:url options:NSFileCoordinatorReadingWithoutChanges error:&coordinationError byAccessor:^(NSURL *readURL) {
+        didRead = YES;
+        NSInputStream *stream = [NSInputStream inputStreamWithURL:readURL];
+        if (!stream) {
+            readError = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadUnknownError userInfo:nil];
+            return;
+        }
         [stream open];
         uint8_t chunk[16384];
         for (;;) {
@@ -152,16 +164,15 @@
             if (buffer.length > limit) { tooLarge = YES; break; }
         }
         [stream close];
-    } else {
-        readError = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadUnknownError userInfo:nil];
-    }
+    }];
     if (access) [url stopAccessingSecurityScopedResource];
     if (tooLarge) {
         [self _showIdentityMessage:@"The selected file exceeds 1 MiB."];
         return;
     }
-    if (readError) {
-        [self _showIdentityMessage:[NSString stringWithFormat:@"Cannot read the selected file: %@ (%@, %ld).", readError.localizedDescription, readError.domain, (long)readError.code]];
+    NSError *error = coordinationError ?: readError;
+    if (error || !didRead) {
+        [self _showIdentityMessage:error ? [NSString stringWithFormat:@"Cannot read the selected file: %@ (%@, %ld).", error.localizedDescription, error.domain, (long)error.code] : @"The document provider did not supply the selected file."];
         return;
     }
     if (!buffer.length) {
