@@ -108,7 +108,7 @@
 - (void)_manageImportedIdentity {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Signing Identity" message:@"Import a PKCS#12 file for your currently signed-in developer team. Imported identities never trigger automatic certificate replacement." preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"Import PKCS#12" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"com.rsa.pkcs-12", @"public.data"] inMode:UIDocumentPickerModeOpen];
+        UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"com.rsa.pkcs-12", @"public.data"] inMode:UIDocumentPickerModeImport];
         picker.delegate = self;
         [self presentViewController:picker animated:YES completion:nil];
     }]];
@@ -129,15 +129,46 @@
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     NSURL *url = urls.firstObject;
     if (!url) return;
+    // Import mode supplies an app-owned copy instead of an external open-in-place URL.
+    // Do not require file-provider size metadata; enforce the limit on bytes actually read.
+    const NSUInteger limit = 1024 * 1024;
     BOOL access = [url startAccessingSecurityScopedResource];
-    NSNumber *size = nil;
-    BOOL sizeOK = [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil] && size.unsignedLongLongValue <= 1024 * 1024;
-    NSData *data = sizeOK ? [NSData dataWithContentsOfURL:url options:0 error:nil] : nil;
+    NSInputStream *stream = [NSInputStream inputStreamWithURL:url];
+    NSMutableData *buffer = [NSMutableData data];
+    NSError *readError = nil;
+    BOOL tooLarge = NO;
+    if (stream) {
+        [stream open];
+        uint8_t chunk[16384];
+        for (;;) {
+            NSUInteger remaining = limit + 1 - buffer.length;
+            NSInteger count = [stream read:chunk maxLength:MIN(sizeof(chunk), remaining)];
+            if (count < 0) {
+                readError = stream.streamError ?: [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadUnknownError userInfo:nil];
+                break;
+            }
+            if (count == 0) break;
+            [buffer appendBytes:chunk length:(NSUInteger)count];
+            if (buffer.length > limit) { tooLarge = YES; break; }
+        }
+        [stream close];
+    } else {
+        readError = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadUnknownError userInfo:nil];
+    }
     if (access) [url stopAccessingSecurityScopedResource];
-    if (!data.length || data.length > 1024 * 1024) {
-        [self _showIdentityMessage:@"Unable to read a PKCS#12 file of at most 1 MiB."];
+    if (tooLarge) {
+        [self _showIdentityMessage:@"The selected file exceeds 1 MiB."];
         return;
     }
+    if (readError) {
+        [self _showIdentityMessage:[NSString stringWithFormat:@"Cannot read the selected file: %@ (%@, %ld).", readError.localizedDescription, readError.domain, (long)readError.code]];
+        return;
+    }
+    if (!buffer.length) {
+        [self _showIdentityMessage:@"The selected file is empty."];
+        return;
+    }
+    NSData *data = [buffer copy];
     UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"PKCS#12 Password" message:@"Enter the file's import password, not your Apple Account password." preferredStyle:UIAlertControllerStyleAlert];
     [prompt addTextFieldWithConfigurationHandler:^(UITextField *field) {
         field.secureTextEntry = YES;
