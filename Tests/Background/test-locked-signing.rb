@@ -18,6 +18,8 @@ Dir.mktmpdir('repro-locked-tests-') do |dir|
   File.write(File.join(dir, 'main.m'), <<~'OBJC')
     #import <Foundation/Foundation.h>
     #import <IOKit/pwr_mgt/IOPMLib.h>
+    #import "RPVErrors.h"
+    #import "RPVNetworkPath.h"
     #define TARGET_OS_SIMULATOR 0
     #define APPLICATION_IDENTIFIER "jp.soh.reprovision.ios"
     #define BKSProcessAssertionFlagPreventSuspend 1
@@ -26,8 +28,6 @@ Dir.mktmpdir('repro-locked-tests-') do |dir|
     // Foundation can load the host's real AssertionServices. Never shadow its
     // Objective-C runtime class; the extracted code uses this explicit fixture.
     #define BKSProcessAssertion RPVFixtureProcessAssertion
-    #define RPVErrorAlreadyUndertakingPipeline 100
-    #define RPVErrorNoSigningRequired 101
     static const NSTimeInterval RPVSigningAssertionFallbackInterval = 300;
     typedef NS_ENUM(NSUInteger, RPVApplicationNotification) { kNewSigningRoutine, kCheckForCredentials, kShowQueuedUpdate };
     #define CHECK(c,m) do { if (!(c)) { fprintf(stderr,"FAIL %s\n",m); exit(1); } else printf("PASS %s\n",m); } while(0)
@@ -95,11 +95,15 @@ Dir.mktmpdir('repro-locked-tests-') do |dir|
     @end
     @interface AppProbe : NSObject
     @property BOOL signingAssertionRequested;
+    @property BOOL daemonSigningInFlight;
+    @property NSUInteger expiryPublishes;
     @property BOOL applicationSigningReportedPerAppError;
     @property(copy) NSString *signingAssertionIdentifier;
     @property(strong) id daemonConnection;
     @end
     @implementation AppProbe
+    // Expiry storage and XPC preferences are outside this lease fixture.
+    - (void)_publishEarliestExpiryToDaemon { self.expiryPublishes++; }
     - (void)_requestSigningAssertionFromDaemon {
       [[self.daemonConnection daemon] applicationRequestsSigningAssertionWithIdentifier:self.signingAssertionIdentifier];
     }
@@ -166,18 +170,21 @@ Dir.mktmpdir('repro-locked-tests-') do |dir|
       CHECK(identifier.length>0 && [daemon.activeSigningIdentifier isEqual:identifier],"real signing-start observer acquires identified lease");
       [app applicationSigningDidStart];
       CHECK([app.signingAssertionIdentifier isEqual:identifier],"duplicate start does not replace active lease");
-      [app applicationSigningCompleteWithError:[NSError errorWithDomain:@"fixture" code:100 userInfo:nil]];
+      [app applicationSigningCompleteWithError:[NSError errorWithDomain:NSCocoaErrorDomain code:RPVErrorAlreadyUndertakingPipeline userInfo:nil]];
       CHECK(app.signingAssertionRequested && [daemon.activeSigningIdentifier isEqual:identifier],"busy response does not finish existing signing pass");
+      CHECK(app.expiryPublishes==0,"busy response does not publish expiry");
       [app applicationSigningCompleteWithError:nil];
       CHECK(!app.signingAssertionRequested && !app.signingAssertionIdentifier && !daemon.activeSigningIdentifier && !daemon.applicationBackgroundAssertion,"real successful completion clears the matching lease");
+      CHECK(app.expiryPublishes==1,"successful completion requests updated expiry");
       [app applicationSigningDidStart]; Drain();
-      [app applicationSigningCompleteWithError:[NSError errorWithDomain:@"fixture" code:101 userInfo:nil]];
+      [app applicationSigningCompleteWithError:[NSError errorWithDomain:NSCocoaErrorDomain code:RPVErrorNoSigningRequired userInfo:nil]];
       CHECK(!daemon.applicationBackgroundAssertion && !app.signingAssertionRequested,"no-signing-needed path also cleans up");
       return 0;
     } }
   OBJC
   binary=File.join(dir,'locked-tests')
   abort 'Compile failed' unless system('xcrun','--sdk','macosx','clang','-fobjc-arc','-fblocks','-Wno-objc-method-access','-Wno-incompatible-pointer-types',
-    '-I',dir,File.join(dir,'main.m'),'-framework','Foundation','-o',binary)
+    '-I',dir,'-I',File.join(root,'Shared/Application Database'),'-I',File.join(root,'Shared/include'),
+    File.join(dir,'main.m'),'-framework','Foundation','-o',binary)
   abort 'Locked signing tests failed' unless system(binary)
 end
