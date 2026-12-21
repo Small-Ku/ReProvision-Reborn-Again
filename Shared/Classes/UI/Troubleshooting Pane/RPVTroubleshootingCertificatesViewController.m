@@ -116,7 +116,11 @@
     self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleGrouped];
 #else
     // Styling on iPad.
-    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+    if (@available(iOS 13.0, *)) {
+        UITableViewStyle style = UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad ? UITableViewStyleInsetGrouped : UITableViewStyleGrouped;
+        self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:style];
+        self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    } else if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
         self.tableView = [[TORoundedTableView alloc] initWithFrame:CGRectZero style:UITableViewStyleGrouped];
         self.tableView.separatorColor = self.tableView.backgroundColor;
     } else {
@@ -196,7 +200,7 @@
     }
 #else
     // Fancy cell styling on iPad
-    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+    if ([tableView isKindOfClass:[TORoundedTableView class]]) {
         cell = [self tableView:(TORoundedTableView *)tableView _ipadCellForIndexPath:indexPath];
     } else {
         cell = [tableView dequeueReusableCellWithIdentifier:cellIdentifier];
