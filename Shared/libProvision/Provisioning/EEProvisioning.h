@@ -50,4 +50,8 @@
  */
 - (void)downloadProvisioningProfileForApplicationIdentifier:(NSString*)identifier applicationName:(NSString*)applicationName binaryLocation:(NSString*)binaryLocation withTeamIDCheck:(NSString* (^)(NSArray*))teamIDCallback systemType:(EESystemType)systemType andCallback:(void (^)(NSError *, NSData*, NSString*, NSDictionary*, NSDictionary*))completionHandler;
 
+// Import an existing developer signing identity after verifying it against the selected team's portal certificates.
++ (BOOL)importSigningIdentity:(NSData *)data password:(NSString *)password allowUnprotected:(BOOL)allowUnprotected teamID:(NSString *)teamID portalCertificates:(NSArray *)certificates error:(NSError **)error;
++ (BOOL)clearImportedSigningIdentityWithError:(NSError **)error;
+
 @end

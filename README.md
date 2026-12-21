@@ -42,6 +42,11 @@ Furthermore, while re-distribution of this software is allowed, support for modi
 ### Account Handling
 Like most provisioning software, ReProvision supports free and paid development Apple accounts. While credentials are stored in the device's Keychain for subsequent re-use, they're only sent to Apple's iTunes Connect API for authentication.
 
+### Import an existing signing identity (iOS)
+In Troubleshooting > Certificates, choose Identity > Import PKCS#12 and enter the archive password. The imported certificate must be listed for the currently signed-in developer team and contain its corresponding private key. It is stored separately from ReProvision's managed certificate in the app's Keychain. When an imported identity is selected, a missing, expired or mismatched identity stops signing instead of automatically creating or revoking a certificate. The downloaded provisioning profile must also contain that certificate before the bundle is signed.
+
+Use Identity > Remove Imported Identity to return to the normal managed-certificate workflow. Removing the local identity does not revoke certificates on Apple's servers. This does not import an Apple account session: a working ReProvision login is still required to renew provisioning profiles.
+
 ### Security-sensitive areas
 This project handles several security-sensitive workflows, including Apple account authentication, Keychain-stored credentials, provisioning API calls, code signing, URL scheme IPA installation, and the background signing daemon.
 
