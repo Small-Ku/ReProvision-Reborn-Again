@@ -1,5 +1,13 @@
 #import <Foundation/Foundation.h>
 
+// Canonicalize only the spelling of the OS field. Preserve the actual
+// provider model, version, build, client identifier and User-Agent.
+// SideStore #1745: the legacy wire label is required by GrandSlam.
+static inline NSString * _Nullable RPVCanonicalRemoteClientInfo(id _Nullable value) {
+    if (![value isKindOfClass:NSString.class]) return nil;
+    return [value stringByReplacingOccurrencesOfString:@"<macOS;" withString:@"<Mac OS X;"];
+}
+
 NS_ASSUME_NONNULL_BEGIN
 
 // Preference keys for the user-selected anisette server.

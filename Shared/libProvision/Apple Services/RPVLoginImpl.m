@@ -638,21 +638,25 @@ static NSString *RPVNormalizedVerificationCode(NSString *code) {
 }
 
 - (void)applyRemoteAnisetteHeaders:(NSDictionary *)headers userAgent:(NSString *)userAgent {
-    // GrandSlam answers -80045 when client info or User-Agent differ from the
-    // identity the anisette server emulates, so send both unchanged.
-    // Based on isideload PR #26 (iloader 2.3.7).
-    _anisetteDataOverride = [headers isKindOfClass:NSDictionary.class] ? [headers copy] : nil;
-    NSString *clientInfo = _anisetteDataOverride[@"X-MMe-Client-Info"];
-    if ([clientInfo isKindOfClass:NSString.class] && clientInfo.length > 0) {
+    // Keep the provider's identity and User-Agent paired (isideload #26).
+    // The OS field has two spellings; use the GrandSlam wire spelling in
+    // both the HTTP header and the request plist, without changing its value.
+    NSMutableDictionary *compatibleHeaders = [headers isKindOfClass:NSDictionary.class] ? [headers mutableCopy] : nil;
+    id originalClientInfo = compatibleHeaders[@"X-MMe-Client-Info"];
+    NSString *clientInfo = RPVCanonicalRemoteClientInfo(originalClientInfo);
+    if (clientInfo.length > 0) {
+        compatibleHeaders[@"X-MMe-Client-Info"] = clientInfo;
         _clientInfoOverride = [clientInfo copy];
     }
+    _anisetteDataOverride = [compatibleHeaders copy];
     if (userAgent.length > 0) {
         self.userAgentOverride = userAgent;
     }
     RPV2FADiagnosticLog(@"client_info.remote", @{
         @"server": [NSURL URLWithString:[RPVRemoteAnisetteProvider currentServerURL]].host ?: @"",
         @"client": RPVDiagnosticClientKind(_clientInfoOverride),
-        @"server_user_agent": @(userAgent.length > 0)
+        @"server_user_agent": @(userAgent.length > 0),
+        @"os_label_normalized": @(clientInfo != nil && ![clientInfo isEqual:originalClientInfo])
     });
 }
 

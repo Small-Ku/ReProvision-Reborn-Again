@@ -150,6 +150,12 @@ static void TestSession(NSDictionary *payload, NSInteger status, NSInteger expec
     }];
     Check(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC)) == 0, name);
     Check(resultError.code == expectedCode && (expectedCode ? result == nil : [result[@"reason"] isEqual:@"authenticated"]), name);
+    if (expectedCode) {
+        Check([resultError.domain isEqualToString:RPVDeveloperServicesErrorDomain], @"error uses Developer Services domain");
+        if (expectedCode == RPVDeveloperServicesSessionExpired)
+            Check([resultError.localizedDescription rangeOfString:@"session has expired"].location != NSNotFound,
+                  @"expired session gives reauthentication guidance");
+    }
     Check(requests.count == 1, @"session validated by exactly one portal request");
     if (!expectedCode) {
         [services updateCurrentTeamIDFromTeams:result[@"teams"] withTeamIDCheck:nil andCallback:^(NSError *error, NSString *teamID) {
@@ -157,6 +163,44 @@ static void TestSession(NSDictionary *payload, NSInteger status, NSInteger expec
         }];
         Check(requests.count == 1, @"team selection did not make a second portal request");
     }
+}
+
+static void TestTeamSelection(void) {
+    EEAppleServices *services = [EEAppleServices new];
+    __block NSError *teamError = nil;
+    __block NSString *selected = nil;
+    [services updateCurrentTeamIDFromTeams:@[@{}]
+                           withTeamIDCheck:nil
+                                 andCallback:^(NSError *error, NSString *teamID) {
+        teamError = error;
+        selected = teamID;
+    }];
+    Check(teamError.code == 2 && services.currentTeamID.length == 0,
+          @"malformed team is rejected without selecting a team");
+
+    teamError = nil;
+    selected = nil;
+    NSArray *teams = @[@{@"teamId":@"FIRST"}, @{@"teamId":@"SECOND"}];
+    [services updateCurrentTeamIDFromTeams:teams
+                           withTeamIDCheck:^NSString *(NSArray *available) { return @"UNKNOWN"; }
+                                 andCallback:^(NSError *error, NSString *teamID) {
+        teamError = error;
+        selected = teamID;
+    }];
+    Check(teamError.code == 2 && services.currentTeamID.length == 0,
+          @"team outside the validated response is rejected");
+
+    teamError = nil;
+    selected = nil;
+    [services updateCurrentTeamIDFromTeams:teams
+                           withTeamIDCheck:^NSString *(NSArray *available) { return @"SECOND"; }
+                                 andCallback:^(NSError *error, NSString *teamID) {
+        teamError = error;
+        selected = teamID;
+    }];
+    Check(teamError == nil && [selected isEqual:@"SECOND"] &&
+          [services.currentTeamID isEqual:@"SECOND"],
+          @"team check can select only a returned team");
 }
 
 int main(void) { @autoreleasepool {
@@ -189,6 +233,8 @@ int main(void) { @autoreleasepool {
     TestSession(@{@"resultCode":@0}, 200, 2, @"missing teams rejected");
     TestSession(@{@"resultCode":@0, @"teams":@[@{}]}, 200, 2, @"invalid team rejected");
     TestSession(@{@"resultCode":@0, @"teams":@[@{@"teamId":@"TESTTEAM"}]}, 200, 0, @"valid session accepted");
+    TestSession(@{@"resultCode":@42, @"resultString":@"portal failure"}, 200, 42, @"non-session portal error remains an error");
+    TestTeamSelection();
     method_exchangeImplementations(original, replacement);
     printf("Failures: %d\n", failures);
     return failures ? 1 : 0;
