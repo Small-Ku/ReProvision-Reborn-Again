@@ -598,6 +598,18 @@ andCompletionHandler:(void (^)(NSError *, NSDictionary *))completionHandler {
 
 - (void)updateCurrentTeamIDFromTeams:(NSArray *)teams withTeamIDCheck:(NSString * (^)(NSArray *))teamIDCallback andCallback:(void (^)(NSError *, NSString *))completionHandler {
     self.teamid = @"";
+    if (![teams isKindOfClass:NSArray.class] || teams.count == 0) {
+        completionHandler(RPVSessionError(2, @"Apple did not return Developer Teams."), @"");
+        return;
+    }
+    for (id team in teams) {
+        if (![team isKindOfClass:NSDictionary.class] ||
+            ![team[@"teamId"] isKindOfClass:NSString.class] || [team[@"teamId"] length] == 0) {
+            completionHandler(RPVSessionError(2, @"Apple returned an invalid Developer Team."), @"");
+            return;
+        }
+    }
+
     NSString *teamId = nil;
     if (teams.count > 1 && teamIDCallback) {
         teamId = teamIDCallback(teams);

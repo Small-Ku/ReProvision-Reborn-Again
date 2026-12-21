@@ -2,8 +2,13 @@ require 'tmpdir'
 require 'fileutils'
 root = File.expand_path('../..', __dir__)
 source = File.read(ARGV[0] || File.join(root, 'Shared/libProvision/Apple Services/RPVLoginImpl.m'))
+services = File.join(root, 'Shared/libProvision/Apple Services')
+provider = File.read(File.join(services, 'RPVRemoteAnisetteProvider.m'))
+automatic_check = provider[/^\+ \(void\)checkServer:.*?^\+ \(NSString \*\)defaultServerValue/m]
+abort 'Auto-selection probe does not canonicalize the remote OS label' unless
+  automatic_check&.include?('RPVCanonicalRemoteClientInfo(')
 helpers = source[source.index('static NSString * const RPV2FADiagnosticsEnabledKey')...source.index('struct ccrng_state *ccDRBGGetRngState')]
-methods = %w[setClientInfoOverride setAnisetteDataOverride defaultRequestHeaders _twoFactorHeadersWithUserIdentity _nativeAnisetteContextRequest _anisetteData _grandSlamClientData].map do |name|
+methods = %w[setClientInfoOverride setAnisetteDataOverride applyRemoteAnisetteHeaders defaultRequestHeaders _twoFactorHeadersWithUserIdentity _nativeAnisetteContextRequest _anisetteData _grandSlamClientData].map do |name|
   start = source.index(/^\- \([^\n]+\)#{name}\b/)
   abort "Missing method #{name}" unless start
   source[start..source.index(/^\}/, start)]
@@ -16,6 +21,7 @@ Dir.mktmpdir('repro-native-compat-') do |build|
     #import <Foundation/Foundation.h>
     #include <errno.h>
     #include <stdlib.h>
+    #import "RPVRemoteAnisetteProvider.h"
     #define TARGET_OS_SIMULATOR 0
     #define RPVInternalLogin2FARequiredTrustedDeviceError 4010
     #define RPVInternalLogin2FARequiredSecondaryAuthError 4011
@@ -40,6 +46,7 @@ Dir.mktmpdir('repro-native-compat-') do |build|
     @interface Probe : NSObject
     @property(nonatomic, strong) NSDictionary *anisetteDataOverride;
     @property(nonatomic, copy) NSString *clientInfoOverride;
+    @property(nonatomic, copy) NSString *userAgentOverride;
     @end
     @implementation Probe
     @synthesize clientInfoOverride = _clientInfoOverride;
@@ -49,6 +56,9 @@ Dir.mktmpdir('repro-native-compat-') do |build|
       return self.anisetteDataOverride.count ? @{} : @{@"X-Mme-Device-Id":@"SECRET_NATIVE_DEVICE"};
     }
     #include "Methods.inc"
+    @end
+    @implementation RPVRemoteAnisetteProvider
+    + (NSString *)currentServerURL { return @"https://anisette.test.invalid"; }
     @end
     static int failures;
     static void Check(BOOL condition, NSString *label) {
@@ -117,6 +127,23 @@ Dir.mktmpdir('repro-native-compat-') do |build|
       Check([RPVCompatibleClientInfo(@"<Mac> <OS> <Kit (com.example.client/1)>") isEqual:@"<Mac> <OS> <Kit (com.example.client/1)>"], @"unrelated client is not rewritten");
       Check([RPVCompatibleClientInfo(@"com.apple.dt.Xcode/26.0 malformed") isEqual:@"com.apple.dt.Xcode/26.0 malformed"], @"malformed token outside client slot is not guessed");
       Check(RPVCompatibleClientInfo(NSNull.null) == nil && [RPVDiagnosticClientKind(NSNull.null) isEqual:@"missing"], @"invalid input handled safely");
+      NSString *remoteClient = @"<Mac15,7> <macOS;27.0;SECRET_BUILD> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+      NSString *canonicalRemote = @"<Mac15,7> <Mac OS X;27.0;SECRET_BUILD> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+      NSMutableDictionary *remoteProfile = [@{@"X-MMe-Client-Info":remoteClient, @"X-Apple-I-MD":@"SECRET_OTP",
+        @"X-Apple-I-MD-M":@"SECRET_MACHINE", @"X-Mme-Device-Id":@"SECRET_DEVICE", @"X-Apple-I-MD-RINFO":@"42"} mutableCopy];
+      [probe applyRemoteAnisetteHeaders:remoteProfile userAgent:@"provider-agent"];
+      Check([probe.clientInfoOverride isEqual:canonicalRemote], @"remote OS label canonicalized");
+      Check([remoteProfile[@"X-MMe-Client-Info"] isEqual:remoteClient], @"provider profile unchanged");
+      Check([probe.anisetteDataOverride[@"X-MMe-Client-Info"] isEqual:canonicalRemote], @"remote body uses same label");
+      Check([[probe defaultRequestHeaders][@"X-MMe-Client-Info"] isEqual:canonicalRemote], @"remote HTTP header uses same label");
+      Check([[probe _grandSlamClientData][@"X-MMe-Client-Info"] isEqual:canonicalRemote], @"remote GrandSlam plist matches");
+      Check([[probe defaultRequestHeaders][@"User-Agent"] isEqual:@"provider-agent"], @"provider User-Agent retained");
+      for (NSString *key in remoteProfile)
+        if (![key isEqual:@"X-MMe-Client-Info"])
+          Check([probe.anisetteDataOverride[key] isEqual:remoteProfile[key]], @"remote attestation metadata unchanged");
+      Check([RPVCanonicalRemoteClientInfo(canonicalRemote) isEqual:canonicalRemote], @"canonical OS label passes through");
+      Check([RPVCanonicalRemoteClientInfo(@"<Phone> <iOS;17.0;BUILD> <AuthKit>") isEqual:@"<Phone> <iOS;17.0;BUILD> <AuthKit>"], @"non-Mac labels preserved");
+      Check(RPVCanonicalRemoteClientInfo(NSNull.null) == nil, @"invalid client info rejected");
       probe.anisetteDataOverride = nil;
       probe.clientInfoOverride = expectedClient;
       Check([[probe _grandSlamClientData][@"X-MMe-Client-Info"] isEqual:expectedClient], @"native fallback keeps working akd identity");
@@ -127,7 +154,7 @@ Dir.mktmpdir('repro-native-compat-') do |build|
   FileUtils.mkdir_p(File.join(app, 'MacOS'))
   binary = File.join(app, 'MacOS/Probe')
   abort 'Compile failed' unless system('xcrun', '--sdk', 'macosx', 'clang', '-fobjc-arc', '-fblocks', '-Wno-incompatible-pointer-types', '-I', build,
-    File.join(build, 'main.m'), '-framework', 'Foundation', '-o', binary)
+    '-I', services, File.join(build, 'main.m'), '-framework', 'Foundation', '-o', binary)
   [false, true].each do |enabled|
     File.write(File.join(app, 'Info.plist'), <<~XML)
       <?xml version="1.0" encoding="UTF-8"?>

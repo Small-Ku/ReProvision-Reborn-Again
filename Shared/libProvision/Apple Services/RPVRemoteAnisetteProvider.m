@@ -248,7 +248,7 @@ static NSString *RPVSHA256String(NSString *string) {
         }
 
         NSDictionary *JSON = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        NSString *clientInfo = RPVAnisetteClientInfo(JSON);
+        NSString *clientInfo = RPVCanonicalRemoteClientInfo(RPVAnisetteClientInfo(JSON));
         if (!clientInfo) {
             completion(NO);
             return;
