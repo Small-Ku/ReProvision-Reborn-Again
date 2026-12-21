@@ -1,0 +1,122 @@
+name: Rootless CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rootless-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rootless:
+    # The existing Xcode build phases invoke the bundled Intel ldid2.
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - name: Checkout source and historical resources
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Native regression tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          ruby Tests/Authentication/run.rb
+          ruby Tests/Authentication/test-diagnostics.rb
+          ruby Tests/Authentication/test-gsa-transport.rb
+          ruby Tests/Authentication/test-native-compat.rb
+          ruby Tests/Background/test-locked-signing.rb
+
+      - name: Install packaging and fixture tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install ldid-procursus dpkg openssl@3 pkgconf
+          openssl_prefix=$(brew --prefix openssl@3)
+          echo "$openssl_prefix/bin" >> "$GITHUB_PATH"
+          echo "PKG_CONFIG_PATH=$openssl_prefix/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "ROOTLESS_LDID=$(brew --prefix ldid-procursus)/bin/ldid" >> "$GITHUB_ENV"
+          brew list --versions ldid-procursus dpkg openssl@3 pkgconf
+
+          # Only dm.pl is needed, not a complete Theos/SDK installation.
+          # This is the dm.pl gitlink from Theos 1e1ddfb68715eb19bcdad30d3a7a058c40e7abd7.
+          theos="$RUNNER_TEMP/theos"
+          mkdir -p "$theos/vendor/dm.pl"
+          git -C "$theos/vendor/dm.pl" init
+          git -C "$theos/vendor/dm.pl" fetch --depth=1 https://github.com/theos/dm.pl.git d9a3b72e274226dd2823c0a7c1d6d05099f4f51c
+          git -C "$theos/vendor/dm.pl" checkout --detach FETCH_HEAD
+          test "$(git -C "$theos/vendor/dm.pl" rev-parse HEAD)" = d9a3b72e274226dd2823c0a7c1d6d05099f4f51c
+          echo "THEOS=$theos" >> "$GITHUB_ENV"
+
+      - name: Imported signing identity fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          openssl version
+          pkg-config --modversion openssl
+          sh Tests/Signing/test-imported-identity.sh
+
+      - name: Install locked CocoaPods dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          pod --version
+          test "$(pod --version)" = "$(awk '/^COCOAPODS: / {print $2}' Podfile.lock)"
+          pod install --deployment
+          git diff --exit-code -- Podfile.lock
+
+      - name: Build rootless package
+        shell: bash
+        run: sh Scripts/build-rootless.sh clean
+
+      - name: Verify packaged metadata, payload and signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(iOS/CydiaPackages/*.deb)
+          test "${#packages[@]}" = 1
+          package="${packages[0]}"
+          control=iOS/RootlessPackage/DEBIAN/control
+          for field in Package Version Architecture; do
+            expected=$(awk -v key="$field:" '$1 == key {print $2}' "$control")
+            test -n "$expected"
+            test "$(dpkg-deb -f "$package" "$field")" = "$expected"
+          done
+          test "$(dpkg-deb -f "$package" Architecture)" = iphoneos-arm64
+          payload=$(mktemp -d)
+          trap 'rm -rf "$payload"' EXIT
+          dpkg-deb -x "$package" "$payload"
+          app="$payload/var/jb/Applications/ReProvision.app"
+          test -d "$app/Base.lproj/Main.storyboardc"
+          test -f "$app/Assets.car"
+          test -f "$app/RMessageView.nib"
+          test -f "$payload/var/jb/Library/LaunchDaemons/jp.soh.reprovisiond.plist"
+          for executable in "$app/ReProvision" "$app/PlugIns/Share.appex/Share" "$payload/var/jb/usr/libexec/reprovisiond"; do
+            test -x "$executable"
+            test "$(lipo -archs "$executable")" = arm64
+            signature=$(codesign -dvvv "$executable" 2>&1)
+            grep -Eq 'CodeDirectory v=(20400|20500|20600)' <<< "$signature"
+          done
+          dpkg-deb -f "$package" Package Version Architecture
+          shasum -a 256 "$package"
+
+      - name: Upload rootless package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: reprovision-rootless-${{ github.sha }}
+          path: iOS/CydiaPackages/*.deb
+          if-no-files-found: error
+          retention-days: 14
