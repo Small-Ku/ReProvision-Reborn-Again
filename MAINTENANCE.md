@@ -38,3 +38,9 @@ Pull requests should be focused and tested on a physical device when they affect
 ## Releases
 
 Maintenance releases may include documentation updates, issue triage improvements, build fixes, compatibility notes, security policy updates, and conservative bug fixes. A maintenance release does not imply support for every iOS version, device, or jailbreak environment.
+
+### Downstream rootless package versions
+
+The Kwoode fork tracks the upstream base version and uses an independent downstream revision, starting at 1 for each base and release phase. A package built from an unreleased upstream version is named `<base>~kwoode.<revision>`; one based on the corresponding published upstream release is named `<base>+kwoode.<revision>`. For example, `0.8.6~kwoode.1` sorts after `0.8.5` and before `0.8.6`, while `0.8.6+kwoode.1` sorts after `0.8.6` and before `0.8.7` under Debian version comparison. Release notes identify the actual upstream base commit.
+
+Git tags use `v<base>-kwoode.<revision>` for the unreleased-upstream phase, since `~` is not valid in a Git ref, and `v<base>+kwoode.<revision>` for the published-upstream phase. The Debian package ID and iOS bundle identifier are unchanged; the app bundle keeps the upstream numeric version. This convention applies to the maintained rootless package, not unvalidated packaging targets.

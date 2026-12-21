@@ -26,6 +26,7 @@ Dir.mktmpdir('repro-gsa-tests-') do |build|
     #define CHECK(condition, message) do { if (!(condition)) { fprintf(stderr, "FAIL: %s\n", message); exit(1); } } while(0)
     @interface Probe : NSObject
     @property(nonatomic, copy) NSString *clientInfoOverride;
+    @property(nonatomic, copy) NSString *userAgentOverride;
     @end
     @implementation Probe
     - (NSError *)createError:(NSString *)message :(int)code {
