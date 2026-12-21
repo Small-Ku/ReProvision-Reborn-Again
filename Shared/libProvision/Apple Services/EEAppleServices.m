@@ -13,6 +13,18 @@
 #import "RPVAuthentication.h"
 #include <string.h>
 
+NSString *const RPVDeveloperServicesErrorDomain = @"ReProvision.DeveloperServices";
+
+static NSError *RPVSessionError(NSInteger code, NSString *message) {
+    return [NSError errorWithDomain:RPVDeveloperServicesErrorDomain code:code
+                           userInfo:@{NSLocalizedDescriptionKey: message}];
+}
+
+static NSError *RPVExpiredSessionError(void) {
+    return RPVSessionError(RPVDeveloperServicesSessionExpired,
+        @"Your Apple Developer session has expired. Open Settings > Sign In Again.");
+}
+
 NSString *const REClientID = @"XABBG36SBA";
 NSString *const REProtocolVersion = @"QH65B2";
 
@@ -63,7 +75,7 @@ static NSError *RPVDeveloperServicesError(NSDictionary *response, NSURL *URL, NS
         ? [NSString stringWithFormat:@"%@ (code %@)", action, codeText] : action;
     NSString *description = [NSString stringWithFormat:@"%@: %@", operation,
                              message ?: @"Apple did not provide an error message."];
-    return [NSError errorWithDomain:@"ReProvision.DeveloperServices"
+    return [NSError errorWithDomain:RPVDeveloperServicesErrorDomain
                                code:hasNumericCode ? code : -1
                            userInfo:@{NSLocalizedDescriptionKey: description}];
 }
@@ -228,6 +240,11 @@ andCompletionHandler:(void (^)(NSError *, NSDictionary *))completionHandler {
                                                   @"retries_remaining": @(retriesRemaining)} mutableCopy];
             [debugFields addEntriesFromDictionary:[RPVLoginImpl debugFieldsForError:error]];
             [RPVLoginImpl logDebugEvent:@"developer_services.response" fields:debugFields];
+            if (!error && statusCode == 401) {
+                [session finishTasksAndInvalidate];
+                completionHandler(RPVExpiredSessionError(), nil);
+                return;
+            }
             if (!error && responseData.length == 0 && ![method isEqualToString:@"POST"] &&
                 statusCode >= 200 && statusCode < 300) {
                 [session finishTasksAndInvalidate];
@@ -309,6 +326,12 @@ andCompletionHandler:(void (^)(NSError *, NSDictionary *))completionHandler {
                     if ([resultString isKindOfClass:NSString.class] && [resultString length] > 0) resultFields[@"result_string"] = resultString;
                     [RPVLoginImpl logDebugEvent:@"developer_services.result" fields:resultFields];
                     NSError *serviceError = RPVDeveloperServicesError(plist, request.URL, method);
+                    if ([serviceError.domain isEqualToString:RPVDeveloperServicesErrorDomain] &&
+                        serviceError.code == RPVDeveloperServicesSessionExpired) {
+                        [session finishTasksAndInvalidate];
+                        completionHandler(RPVExpiredSessionError(), nil);
+                        return;
+                    }
                     completionHandler(serviceError, serviceError ? nil : plist);
                 }
             }
@@ -432,15 +455,22 @@ andCompletionHandler:(void (^)(NSError *, NSDictionary *))completionHandler {
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 - (void)ensureSessionWithIdentity:(NSString *)identity gsToken:(NSString *)token andCompletionHandler:(void (^)(NSError *error, NSDictionary *plist))completionHandler {
-    self.credentials = [[NSURLCredential alloc] initWithUser:identity password:token persistence:NSURLCredentialPersistencePermanent];
-
-    // TODO: Validate credentials
-
-    NSMutableDictionary *resultDictionary = [NSMutableDictionary dictionary];
-    [resultDictionary setObject:@"authenticated" forKey:@"reason"];
-    [resultDictionary setObject:@"" forKey:@"userString"];
-
-    completionHandler(nil, resultDictionary);
+    if (identity.length == 0 || token.length == 0) {
+        completionHandler(RPVExpiredSessionError(), nil);
+        return;
+    }
+    NSURLCredential *credentials = [[NSURLCredential alloc] initWithUser:identity password:token persistence:NSURLCredentialPersistenceNone];
+    [self listTeamsWithCredentials:credentials completionHandler:^(NSError *error, NSDictionary *plist) {
+        if (error) {
+            completionHandler(error, nil);
+            return;
+        }
+        self.credentials = credentials;
+        NSMutableDictionary *result = [plist mutableCopy];
+        result[@"reason"] = @"authenticated";
+        result[@"userString"] = @"";
+        completionHandler(nil, result);
+    }];
 }
 
 - (void)signInWithUsername:(NSString *)username password:(NSString *)password andCompletionHandler:(void (^)(NSError *, NSDictionary *, NSURLCredential *))completionHandler {
@@ -566,34 +596,38 @@ andCompletionHandler:(void (^)(NSError *, NSDictionary *))completionHandler {
     return self.teamid;
 }
 
+- (void)updateCurrentTeamIDFromTeams:(NSArray *)teams withTeamIDCheck:(NSString * (^)(NSArray *))teamIDCallback andCallback:(void (^)(NSError *, NSString *))completionHandler {
+    self.teamid = @"";
+    NSString *teamId = nil;
+    if (teams.count > 1 && teamIDCallback) {
+        teamId = teamIDCallback(teams);
+    } else if (teams.count == 1) {
+        teamId = teams[0][@"teamId"];
+    }
+    if (![teamId isKindOfClass:NSString.class] || teamId.length == 0) {
+        completionHandler(RPVSessionError(2, @"No usable Developer Team was selected."), @"");
+        return;
+    }
+    BOOL found = NO;
+    for (NSDictionary *team in teams) {
+        if ([team[@"teamId"] isEqual:teamId]) { found = YES; break; }
+    }
+    if (!found) {
+        completionHandler(RPVSessionError(2, @"The selected Developer Team is not available for this account."), @"");
+        return;
+    }
+    self.teamid = teamId;
+    completionHandler(nil, teamId);
+}
+
 - (void)updateCurrentTeamIDWithTeamIDCheck:(NSString * (^)(NSArray *))teamIDCallback andCallback:(void (^)(NSError *, NSString *))completionHandler {
-    // We also want to pull the Team ID for this user, rather than find it on installation.
     [self listTeamsWithCompletionHandler:^(NSError *error, NSDictionary *plist) {
         if (error) {
-            // XXX: It is possible for a user to never have signed up for a development
-            // account with Apple with their existing ID. Thus, we should hit here if
-            // that's the case!
-
             self.teamid = @"";
             completionHandler(error, @"");
             return;
         }
-
-        NSArray *teams = [plist[@"teams"] isKindOfClass:NSArray.class] ? plist[@"teams"] : nil;
-
-        NSString *teamId = nil;
-
-        // If there are multiple teams this user is in, request which one they want to use.
-        if (teams.count > 1) {
-            teamId = teamIDCallback(teams);
-        } else if (teams.count == 1) {
-            NSDictionary *onlyTeam = teams[0];
-            teamId = [onlyTeam objectForKey:@"teamId"];
-        }
-
-        self.teamid = teamId ?: @"";
-
-        completionHandler(nil, self.teamid);
+        [self updateCurrentTeamIDFromTeams:plist[@"teams"] withTeamIDCheck:teamIDCallback andCallback:completionHandler];
     }];
 }
 
@@ -621,10 +655,25 @@ andCompletionHandler:(void (^)(NSError *, NSDictionary *))completionHandler {
     [self _doActionWithName:@"listTeams.action" systemType:EESystemTypeUndefined extraDictionary:nil credentials:credentials andCompletionHandler:^(NSError *error, NSDictionary *plist) {
         if (error) {
             completionHandler(error, nil);
-        } else {
-            // Hit the completion handler.
-            completionHandler(nil, plist);
+            return;
         }
+        id code = plist[@"resultCode"];
+        id teams = plist[@"teams"];
+        BOOL success = !code || [code isEqual:@0] || [code isEqual:@"0"];
+        if (!success || ![teams isKindOfClass:NSArray.class]) {
+            NSString *message = [plist[@"userString"] isKindOfClass:NSString.class] ? plist[@"userString"] : nil;
+            if (message.length == 0 && [plist[@"resultString"] isKindOfClass:NSString.class]) message = plist[@"resultString"];
+            completionHandler(RPVSessionError(2, message.length ? message : @"Apple did not return Developer Teams."), nil);
+            return;
+        }
+        for (id team in teams) {
+            if (![team isKindOfClass:NSDictionary.class] ||
+                ![team[@"teamId"] isKindOfClass:NSString.class] || [team[@"teamId"] length] == 0) {
+                completionHandler(RPVSessionError(2, @"Apple returned an invalid Developer Team."), nil);
+                return;
+            }
+        }
+        completionHandler(nil, plist);
     }];
 }
 

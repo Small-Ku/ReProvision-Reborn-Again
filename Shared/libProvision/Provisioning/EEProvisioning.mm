@@ -327,54 +327,15 @@ static BOOL RPVProfileContainsImportedCertificate(NSData *profile, NSDictionary 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 - (void)_provisioningStageOneWithIdentifier:(NSString *)identifier withTeamIDCheck:(NSString * (^)(NSArray *))teamIDCallback andCallback:(void (^)(NSError *))completionHandler {
-    /*
-     * Stage 1
-     * 1. Sign in
-     * 2. Update Team ID value stored locally.
-     */
-
-    [self _signIn:_identity gsToken:_gsToken withCallback:^(NSError *error) {
-        if (!error) {
-            // Only continue if authenticated!
-            NSLog(@"Authenticated!");
-
-            [[EEAppleServices sharedInstance] updateCurrentTeamIDWithTeamIDCheck:teamIDCallback andCallback:^(NSError *error, NSString *teamid) {
-                if (error) {
-                    completionHandler(error);
-                    return;
-                }
-
-                NSLog(@"Team ID: %@", teamid);
-
-                if (teamid.length == 0) {
-                    NSError *error = [EEProvisioning _errorFromString:@"No Team ID found for this Apple Developer account."];
-                    completionHandler(error);
-                } else {
-                    completionHandler(nil);
-                }
-            }];
-        } else {
-            completionHandler(error);
-        }
-    }];
-}
-
-- (void)_signIn:(NSString *)identity gsToken:(NSString *)gsToken withCallback:(void (^)(NSError *))completionHandler {
-    [[EEAppleServices sharedInstance] ensureSessionWithIdentity:identity gsToken:gsToken andCompletionHandler:^(NSError *error, NSDictionary *plist) {
+    EEAppleServices *services = [EEAppleServices sharedInstance];
+    [services ensureSessionWithIdentity:_identity gsToken:_gsToken andCompletionHandler:^(NSError *error, NSDictionary *plist) {
         if (error) {
             completionHandler(error);
             return;
         }
-
-        // TODO: Check plist for errors.
-
-        NSString *reason = [plist objectForKey:@"reason"];
-        NSString *userString = [plist objectForKey:@"userString"];
-        BOOL authenticated = [reason isEqualToString:@"authenticated"];
-
-        NSError *error2 = [EEProvisioning _errorFromString:[NSString stringWithFormat:@"%@ %@", reason, userString]];
-
-        completionHandler(authenticated ? nil : error2);
+        [services updateCurrentTeamIDFromTeams:plist[@"teams"] withTeamIDCheck:teamIDCallback andCallback:^(NSError *teamError, NSString *teamID) {
+            completionHandler(teamError);
+        }];
     }];
 }
 

@@ -71,11 +71,15 @@
 
     // Logged in
 
-    NSString *title = [NSString stringWithFormat:@"Apple ID: %@", [[RPVResources getUsername] componentsSeparatedByString:@"|"][1]];
+    NSString *title = [NSString stringWithFormat:@"Apple ID: %@", [[RPVResources getUsername] componentsSeparatedByString:@"|"].lastObject ?: @""];
     _loggedInSpec = [PSSpecifier preferenceSpecifierNamed:title target:self set:nil get:nil detail:nil cell:PSStaticTextCell edit:nil];
     [_loggedInSpec setProperty:@"appleid" forKey:@"key"];
 
     [loggedIn addObject:_loggedInSpec];
+
+    PSSpecifier *refresh = [PSSpecifier preferenceSpecifierNamed:@"Sign In Again" target:self set:nil get:nil detail:nil cell:PSButtonCell edit:nil];
+    [refresh setButtonAction:@selector(didClickSignIn:)];
+    [loggedIn addObject:refresh];
 
     PSSpecifier *signout = [PSSpecifier preferenceSpecifierNamed:@"Sign Out" target:self set:nil get:nil detail:nil cell:PSButtonCell edit:nil];
     [signout setButtonAction:@selector(didClickSignOut:)];

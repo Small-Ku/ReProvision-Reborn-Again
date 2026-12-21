@@ -153,6 +153,22 @@ static dispatch_once_t nanoRegistryOnceToken;
     [[NSUserDefaults standardUserDefaults] setObject:CURRENT_CREDENTIALS_VERSION forKey:@"credentialsVersion"];
 }
 
++ (BOOL)refreshSessionForIdentity:(NSString *)identity token:(NSString *)token teamID:(NSString *)teamID error:(NSError **)error {
+    NSString *cached = [self getUsername];
+    NSString *accountID = [cached componentsSeparatedByString:@"|"].firstObject;
+    NSString *newAccountID = [identity componentsSeparatedByString:@"|"].firstObject;
+    if (accountID.length == 0 || ![accountID isEqual:newAccountID] ||
+        teamID.length == 0 || ![teamID isEqual:[self getTeamID]] || token.length == 0) {
+        if (error) *error = [NSError errorWithDomain:@"ReProvision.Authentication" code:2
+            userInfo:@{NSLocalizedDescriptionKey: @"Sign in with the existing Apple ID and Developer Team. To change accounts, sign out explicitly."}];
+        return NO;
+    }
+    // Only update the GS token for the existing keychain account; do not touch signing identities.
+    if (![SAMKeychain setPassword:token forService:SERVICENAME account:cached error:error]) return NO;
+    [[NSUserDefaults standardUserDefaults] setObject:CURRENT_CREDENTIALS_VERSION forKey:@"credentialsVersion"];
+    return YES;
+}
+
 + (void)migrateStoredCredentialsForBackgroundAccessIfPossible {
 #if TARGET_OS_SIMULATOR
     if ([NSProcessInfo processInfo].environment[@"RPV_SIMULATOR_TEST_PASSWORD"])

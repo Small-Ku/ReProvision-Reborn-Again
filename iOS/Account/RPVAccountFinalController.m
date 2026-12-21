@@ -102,7 +102,33 @@
     self.activityIndicatorView.hidden = NO;
     [self.activityIndicatorView startAnimating];
 
-    // Check whether the user needs to revoke any existing codesigning certificate.
+    // A session refresh is not initial account/device enrollment.
+    // Verify the new credentials and keep all existing signing identities.
+    if ([RPVResources getUsername].length > 0) {
+        [[EEAppleServices sharedInstance] ensureSessionWithIdentity:self.identity gsToken:self.gsToken andCompletionHandler:^(NSError *error, NSDictionary *plist) {
+            if (error) {
+                [self _showError:error withTitle:@"Could Not Refresh Session" retryAction:^{ [self _checkDevelopmentCertificates]; }];
+                return;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                BOOL teamAvailable = NO;
+                for (NSDictionary *team in plist[@"teams"]) {
+                    if ([team[@"teamId"] isEqual:self.teamId]) { teamAvailable = YES; break; }
+                }
+                NSError *refreshError = nil;
+                if (!teamAvailable) {
+                    refreshError = [NSError errorWithDomain:@"ReProvision.Authentication" code:2 userInfo:@{NSLocalizedDescriptionKey: @"The existing Developer Team is not available."}];
+                } else if ([RPVResources refreshSessionForIdentity:self.identity token:self.gsToken teamID:self.teamId error:&refreshError]) {
+                    [self _done];
+                    return;
+                }
+                [self _showError:refreshError withTitle:@"Could Not Refresh Session" retryAction:^{ [self _checkDevelopmentCertificates]; }];
+            });
+        }];
+        return;
+    }
+
+    // First-time account setup.
     [[EEAppleServices sharedInstance] listTeamsWithCompletionHandler:^(NSError *error, NSDictionary *dictionary) {
         if (error) {
             [self _showError:error withTitle:@"Could Not Check Your Account" retryAction:^{
