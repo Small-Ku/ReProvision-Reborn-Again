@@ -16,6 +16,9 @@ typedef enum : NSUInteger {
     EESystemTypetvOS
 } EESystemType;
 
+FOUNDATION_EXPORT NSString *const RPVDeveloperServicesErrorDomain;
+enum { RPVDeveloperServicesSessionExpired = 1100 };
+
 @interface EEAppleServices : NSObject
 
 + (instancetype)sharedInstance;
@@ -43,6 +46,8 @@ typedef enum : NSUInteger {
 /**
  * TODO: Docs!
  */
+- (void)updateCurrentTeamIDFromTeams:(NSArray *)teams withTeamIDCheck:(NSString * (^)(NSArray *))teamIDCallback andCallback:(void (^)(NSError *, NSString *))completionHandler;
+
 - (void)updateCurrentTeamIDWithTeamIDCheck:(NSString * (^)(NSArray *))teamIDCallback andCallback:(void (^)(NSError *, NSString *))completionHandler;
 
 /**

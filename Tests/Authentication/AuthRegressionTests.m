@@ -3,6 +3,7 @@
 #import "EEAppleServices.h"
 #import "RPVAuthentication.h"
 #import "AuthKit.h"
+#import "RPVLoginImpl.h"
 
 // Also compile against the old source to demonstrate the regressions.
 @interface EEAppleServices (TestLoginBindingDeclaration)
@@ -45,6 +46,14 @@ static BOOL holdPreparation;
 
 static NSMutableArray<NSURLRequest *> *requests;
 static BOOL failFirstResponse;
+static NSDictionary *portalResponse;
+static NSInteger portalStatus = 200;
+
+// Diagnostics do not participate in fake-transport tests.
+@implementation RPVLoginImpl
++ (void)logDebugEvent:(NSString *)event fields:(NSDictionary *)fields {}
++ (NSDictionary *)debugFieldsForError:(NSError *)error { return @{}; }
+@end
 @interface FakeAppleProtocol : NSURLProtocol
 @end
 @implementation FakeAppleProtocol
@@ -57,10 +66,10 @@ static BOOL failFirstResponse;
         fail = failFirstResponse && requests.count == 1;
     }
     NSData *data = fail ? [@"<html>temporarily unavailable</html>" dataUsingEncoding:NSUTF8StringEncoding]
-        : [NSPropertyListSerialization dataWithPropertyList:@{@"resultCode":@0, @"teams":@[]}
+        : [NSPropertyListSerialization dataWithPropertyList:(portalResponse ?: @{@"resultCode":@0, @"teams":@[]})
             format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
     NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:self.request.URL
-        statusCode:fail ? 503 : 200 HTTPVersion:@"HTTP/1.1"
+        statusCode:fail ? 503 : portalStatus HTTPVersion:@"HTTP/1.1"
         headerFields:@{@"Content-Type":fail ? @"text/html" : @"text/x-xml-plist"}];
     [self.client URLProtocol:self didReceiveResponse:response cacheStoragePolicy:NSURLCacheStorageNotAllowed];
     [self.client URLProtocol:self didLoadData:data];
@@ -124,6 +133,32 @@ static void TestCredentialRace(BOOL explicitLogin, BOOL retry) {
     }
 }
 
+static void TestSession(NSDictionary *payload, NSInteger status, NSInteger expectedCode, NSString *name) {
+    portalResponse = payload;
+    portalStatus = status;
+    requests = [NSMutableArray new];
+    failFirstResponse = NO;
+    holdPreparation = NO;
+    EEAppleServices *services = [EEAppleServices new];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block NSError *resultError;
+    __block NSDictionary *result;
+    [services ensureSessionWithIdentity:@"123|test" gsToken:@"fixture-token" andCompletionHandler:^(NSError *error, NSDictionary *plist) {
+        resultError = error;
+        result = plist;
+        dispatch_semaphore_signal(done);
+    }];
+    Check(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC)) == 0, name);
+    Check(resultError.code == expectedCode && (expectedCode ? result == nil : [result[@"reason"] isEqual:@"authenticated"]), name);
+    Check(requests.count == 1, @"session validated by exactly one portal request");
+    if (!expectedCode) {
+        [services updateCurrentTeamIDFromTeams:result[@"teams"] withTeamIDCheck:nil andCallback:^(NSError *error, NSString *teamID) {
+            Check(!error && [teamID isEqual:@"TESTTEAM"], @"verified team reused without another request");
+        }];
+        Check(requests.count == 1, @"team selection did not make a second portal request");
+    }
+}
+
 int main(void) { @autoreleasepool {
     Parser *parser = [Parser new];
     Check([[parser _twoFactorErrorCodeFromResponseDictionary:@{@"ec":@0, @"Response":@{@"Status":@{@"ec":@(-21669)}}}] isEqual:@(-21669)], @"nested failure overrides outer success");
@@ -148,6 +183,12 @@ int main(void) { @autoreleasepool {
     TestCredentialRace(NO, NO);
     TestCredentialRace(YES, NO);
     TestCredentialRace(YES, YES);
+    TestSession(@{@"resultCode":@1100, @"resultString":@"expired"}, 200, 1100, @"expired GS token rejected");
+    TestSession(@{@"resultCode":@"1100"}, 200, 1100, @"string expired code rejected");
+    TestSession(@{@"resultCode":@0, @"teams":@[]}, 401, 1100, @"HTTP 401 rejected");
+    TestSession(@{@"resultCode":@0}, 200, 2, @"missing teams rejected");
+    TestSession(@{@"resultCode":@0, @"teams":@[@{}]}, 200, 2, @"invalid team rejected");
+    TestSession(@{@"resultCode":@0, @"teams":@[@{@"teamId":@"TESTTEAM"}]}, 200, 0, @"valid session accepted");
     method_exchangeImplementations(original, replacement);
     printf("Failures: %d\n", failures);
     return failures ? 1 : 0;

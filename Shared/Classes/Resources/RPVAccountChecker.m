@@ -71,7 +71,9 @@
         id portalCode = plist[@"resultCode"];
         BOOL invalidPortalCode = portalCode && (![portalCode respondsToSelector:@selector(integerValue)] || [portalCode integerValue] != 0);
         BOOL portalFailure = error || !teams || invalidPortalCode || (teams.count == 0 && portalMessage.length > 0);
-        if (portalFailure && remainingRetries > 0) {
+        BOOL expiredSession = [error.domain isEqual:RPVDeveloperServicesErrorDomain] &&
+                              error.code == RPVDeveloperServicesSessionExpired;
+        if (portalFailure && !expiredSession && remainingRetries > 0) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.75 * NSEC_PER_SEC)),
                            dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
                 [self _loadTeamsAfterLoginWithResultCode:resultCode

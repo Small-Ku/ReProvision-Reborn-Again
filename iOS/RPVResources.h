@@ -38,6 +38,7 @@
 + (NSString *)getTeamID;
 + (NSString *)getCredentialsVersion;
 + (void)storeUsername:(NSString *)username password:(NSString *)password andTeamID:(NSString *)teamId;
++ (BOOL)refreshSessionForIdentity:(NSString *)identity token:(NSString *)token teamID:(NSString *)teamID error:(NSError **)error;
 + (void)migrateStoredCredentialsForBackgroundAccessIfPossible;
 
 + (void)userDidRequestAccountSignIn;
